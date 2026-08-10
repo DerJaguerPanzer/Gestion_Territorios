@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Panel de Avance - Territorios</title>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
+<link rel="stylesheet" href="shared/styles.css" />
+<script src="shared/supabase-config.js"></script>
+<script src="shared/auth.js"></script>
+</head>
+<body>
+<header>
+  <div class="title-block">
+    <h1>Panel de Avance</h1>
+    <span>Progreso de cuadras por territorio &middot; visible para todos, en vivo</span>
+  </div>
+</header>
+
+<div id="dashboard">
+  <div class="overall-summary">
+    <span class="big" id="overallPct">0%</span>
+    <span class="label">avance total &middot; <span id="overallCount">0 / 0</span> cuadras</span>
+  </div>
+
+  <div class="grid" id="grid"></div>
+</div>
+
+<script>
+  const TOTAL_TERRITORIOS = 14;
+  const grid = document.getElementById('grid');
+  const territoryData = {}; // num -> { total, done }
+
+  let dashboardStarted = false;
+
+  initAuth(() => {
+    // solo actualiza el badge de login/logout; no bloquea la carga del panel
+  });
+
+  if (!dashboardStarted) {
+    dashboardStarted = true;
+    init();
+  }
+
+  async function loadCounts() {
+    // conteos totales por territorio, a partir de los geojson (fijos, no cambian)
+    const totals = {};
+    await Promise.all(
+      Array.from({ length: TOTAL_TERRITORIOS }, async (_, i) => {
+        const num = i + 1;
+        const res = await fetch('data/territorio_' + num + '.geojson');
+        if (!res.ok) throw new Error('No se pudo cargar territorio ' + num);
+        const geodata = await res.json();
+        const cuadras = geodata.features.filter(f => (f.properties.name || '').match(/^T\d+C\d+$/));
+        totals[num] = cuadras.length;
+      })
+    );
+    return totals;
+  }
+
+  async function loadDoneCounts() {
+    // estado real desde Supabase: cuantas estan marcadas como hechas por territorio
+    const { data, error } = await supabaseClient
+      .from('cuadras')
+      .select('territorio, done');
+
+    if (error) throw error;
+
+    const done = {};
+    for (let i = 1; i <= TOTAL_TERRITORIOS; i++) done[i] = 0;
+    for (const row of data) {
+      if (row.done) done[row.territorio] = (done[row.territorio] || 0) + 1;
+    }
+    return done;
+  }
+
+  function render() {
+    grid.innerHTML = '';
+    let grandTotal = 0;
+    let grandDone = 0;
+
+    for (let num = 1; num <= TOTAL_TERRITORIOS; num++) {
+      const total = territoryData[num]?.total || 0;
+      const done = territoryData[num]?.done || 0;
+      grandTotal += total;
+      grandDone += done;
+
+      const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+
+      const card = document.createElement('a');
+      card.className = 'card';
+      card.href = 'territorio.html?t=' + num;
+      card.innerHTML = `
+        <div class="card-top">
+          <span class="name">Territorio ${num}</span>
+          <span class="pct">${pct}%</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" style="width:${pct}%"></div>
+        </div>
+        <div class="card-sub">${done} / ${total} cuadras hechas</div>
+      `;
+      grid.appendChild(card);
+    }
+
+    const overallPct = grandTotal > 0 ? Math.round((grandDone / grandTotal) * 100) : 0;
+    document.getElementById('overallPct').textContent = overallPct + '%';
+    document.getElementById('overallCount').textContent = grandDone + ' / ' + grandTotal;
+  }
+
+  async function init() {
+    try {
+      const [totals, doneCounts] = await Promise.all([loadCounts(), loadDoneCounts()]);
+      for (let num = 1; num <= TOTAL_TERRITORIOS; num++) {
+        territoryData[num] = { total: totals[num] || 0, done: doneCounts[num] || 0 };
+      }
+      render();
+    } catch (err) {
+      document.getElementById('dashboard').innerHTML =
+        '<div style="padding:20px;font-size:14px;">Error cargando el panel: ' + err.message + '</div>';
+      return;
+    }
+
+    // ---- Suscripcion en tiempo real a TODA la tabla: si alguien marca
+    // una cuadra desde cualquier territorio, este panel se recalcula solo ----
+    supabaseClient
+      .channel('cuadras-dashboard')
+      .on(
+        'postgres_changes',
+        { event: 'UPDATE', schema: 'public', table: 'cuadras' },
+        (payload) => {
+          const { territorio, done } = payload.new;
+          const before = payload.old.done;
+          if (before === done) return; // sin cambio real en el estado "hecha"
+          if (!territoryData[territorio]) return;
+          territoryData[territorio].done += done ? 1 : -1;
+          render();
+        }
+      )
+      .subscribe();
+  }
+</script>
+</body>
+</html>

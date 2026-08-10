@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Territorio - Seguimiento de Cuadras</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
+<link rel="stylesheet" href="shared/styles.css" />
+<script src="shared/supabase-config.js"></script>
+<script src="shared/auth.js"></script>
+<style>
+  #app { display: flex; flex-direction: column; height: 100%; }
+  #map { flex: 1; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div class="title-block">
+      <h1 id="pageTitle">Territorio</h1>
+      <span>Visible para todos &middot; inicia sesi&oacute;n para marcar cuadras</span>
+    </div>
+    <div id="legend">
+      <span><span class="swatch" style="background:#7c3aed; opacity:0.35;"></span>Territorio</span>
+      <span><span class="swatch" style="background:#000; opacity:0.25;"></span>Cuadra pendiente</span>
+      <span><span class="swatch" style="background:#16a34a;"></span>Cuadra hecha</span>
+    </div>
+    <div id="stats">
+      <span>Hechas: <b id="doneCount">0</b> / <b id="totalCount">0</b></span>
+      <button id="resetTerrBtn" class="btn btn-warning" style="display:none;">Desmarcar todo</button>
+      <a class="back-btn" href="index.html">&larr; Volver al panel</a>
+    </div>
+  </header>
+  <div id="map"></div>
+</div>
+
+<div class="modal-overlay" id="modalOverlay">
+  <div class="modal-box">
+    <h2 id="modalTitle">Marcar cuadra</h2>
+    <p id="modalQuestion">&iquest;Desea marcar como hecha esta cuadra?</p>
+    <div class="modal-actions">
+      <button class="btn btn-secondary" id="btnCancelar">Cancelar</button>
+      <button class="btn btn-primary" id="btnAceptar">Aceptar</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-overlay" id="resetOverlay">
+  <div class="modal-box">
+    <h2>Desmarcar todo el territorio</h2>
+    <p>Esto va a poner en <b>pendiente</b> las <b id="resetCuadraCount">-</b> cuadras de este territorio que
+       est&aacute;n marcadas como hechas. <b>Esta acci&oacute;n no se puede deshacer.</b> &iquest;Confirmas que
+       quieres continuar?</p>
+    <div class="modal-actions">
+      <button class="btn btn-secondary" id="btnCancelReset">Cancelar</button>
+      <button class="btn btn-warning" id="btnConfirmReset">S&iacute;, desmarcar todo</button>
+    </div>
+  </div>
+</div>
+
+<script>
+  // ---- 1. Determine which territory to load from the URL: territorio.html?t=1 ----
+  const params = new URLSearchParams(window.location.search);
+  const terrNum = parseInt(params.get('t'), 10);
+
+  if (!terrNum || terrNum < 1 || terrNum > 14) {
+    document.getElementById('app').innerHTML =
+      '<div style="padding:40px;font-size:14px;">' +
+      'Falta o es inv&aacute;lido el par&aacute;metro de territorio en la URL. ' +
+      'Usa algo como <code>territorio.html?t=1</code>. ' +
+      '<a href="index.html">Volver al panel</a></div>';
+    throw new Error('parametro t invalido');
+  }
+
+  document.getElementById('pageTitle').textContent = 'Territorio ' + terrNum;
+  document.title = 'Territorio ' + terrNum + ' - Seguimiento de Cuadras';
+
+  // ---- 2. El mapa carga para cualquiera, sin pedir login (lectura publica) ----
+  initAuth((user) => {
+    // el boton de "Desmarcar todo" solo se muestra a quien tiene sesion iniciada;
+    // en modo lectura (sin login) no aparece en absoluto
+    document.getElementById('resetTerrBtn').style.display = user ? 'inline-flex' : 'none';
+  });
+
+  fetch('data/territorio_' + terrNum + '.geojson')
+    .then(res => {
+      if (!res.ok) throw new Error('No se pudo cargar data/territorio_' + terrNum + '.geojson');
+      return res.json();
+    })
+    .then(geodata => initMap(geodata))
+    .catch(err => {
+      document.getElementById('app').innerHTML =
+        '<div style="padding:40px;font-size:14px;">Error cargando el mapa: ' + err.message + '</div>';
+    });
+
+  async function initMap(geodata) {
+    const map = L.map('map', { zoomControl: true });
+
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '&copy; OpenStreetMap contributors',
+      maxZoom: 20
+    }).addTo(map);
+
+    const terrFeature = geodata.features.find(f => (f.properties.name || '').startsWith('Territorio'));
+    const cuadraFeatures = geodata.features.filter(f => (f.properties.name || '').match(/^T\d+C\d+$/));
+
+    // --- Territorio layer goes in first -> renders BELOW cuadra layer, clicks pass through ---
+    const terrLayer = L.geoJSON(terrFeature, {
+      interactive: false,
+      style: {
+        color: '#7c3aed',
+        weight: 2,
+        fillColor: '#7c3aed',
+        fillOpacity: 0.12
+      }
+    }).addTo(map);
+
+    // ---- 3. Traer el estado real de la base de datos para este territorio ----
+    const { data: rows, error: fetchError } = await supabaseClient
+      .from('cuadras')
+      .select('name, done')
+      .eq('territorio', terrNum);
+
+    if (fetchError) {
+      document.getElementById('app').innerHTML =
+        '<div style="padding:40px;font-size:14px;">Error leyendo la base de datos: ' + fetchError.message + '</div>';
+      return;
+    }
+
+    const doneState = {};
+    for (const row of rows) {
+      doneState[row.name] = row.done;
+    }
+
+    // guardamos referencia a cada capa Leaflet por nombre para poder
+    // actualizar su estilo cuando llegue un cambio (propio o de otra persona)
+    const layerByName = {};
+
+    function cuadraStyle(name) {
+      if (doneState[name]) {
+        return { color: '#15803d', weight: 1.5, fillColor: '#16a34a', fillOpacity: 0.55 };
+      }
+      return { color: '#333333', weight: 1, fillColor: '#000000', fillOpacity: 0.15 };
+    }
+
+    function updateStats() {
+      const total = cuadraFeatures.length;
+      const done = Object.values(doneState).filter(Boolean).length;
+      document.getElementById('totalCount').textContent = total;
+      document.getElementById('doneCount').textContent = done;
+    }
+
+    const modalOverlay = document.getElementById('modalOverlay');
+    const modalTitle = document.getElementById('modalTitle');
+    const modalQuestion = document.getElementById('modalQuestion');
+    const btnAceptar = document.getElementById('btnAceptar');
+    const btnCancelar = document.getElementById('btnCancelar');
+    let activeLayer = null;
+    let activeName = null;
+    let activeMode = null; // 'mark' o 'unmark'
+
+    function openModal(name, layer, mode) {
+      activeName = name;
+      activeLayer = layer;
+      activeMode = mode;
+
+      if (mode === 'unmark') {
+        modalTitle.textContent = 'Desmarcar cuadra';
+        modalQuestion.innerHTML = '&iquest;Desea desmarcar la cuadra <b>' + name + '</b> y dejarla de nuevo como pendiente?';
+        btnAceptar.textContent = 'Desmarcar';
+        btnAceptar.className = 'btn btn-warning';
+      } else {
+        modalTitle.textContent = 'Marcar cuadra';
+        modalQuestion.innerHTML = '&iquest;Desea marcar como hecha la cuadra <b>' + name + '</b>?';
+        btnAceptar.textContent = 'Aceptar';
+        btnAceptar.className = 'btn btn-primary';
+      }
+
+      modalOverlay.classList.add('open');
+    }
+    function closeModal() {
+      modalOverlay.classList.remove('open');
+      activeLayer = null;
+      activeName = null;
+      activeMode = null;
+    }
+
+    btnCancelar.addEventListener('click', closeModal);
+    modalOverlay.addEventListener('click', (e) => {
+      if (e.target === modalOverlay) closeModal();
+    });
+
+    btnAceptar.addEventListener('click', async () => {
+      if (!activeLayer || !activeName || !activeMode) { closeModal(); return; }
+
+      const nameToUpdate = activeName;
+      const newDoneValue = activeMode === 'unmark' ? false : true;
+      const savingLabel = activeMode === 'unmark' ? 'Desmarcando...' : 'Guardando...';
+      const restLabel = activeMode === 'unmark' ? 'Desmarcar' : 'Aceptar';
+
+      btnAceptar.disabled = true;
+      btnAceptar.textContent = savingLabel;
+
+      // ---- 4. Escribir el cambio real en Supabase ----
+      const { error: updateError } = await supabaseClient
+        .from('cuadras')
+        .update({ done: newDoneValue })
+        .eq('name', nameToUpdate);
+
+      btnAceptar.disabled = false;
+      btnAceptar.textContent = restLabel;
+
+      if (updateError) {
+        alert('No se pudo guardar el cambio: ' + updateError.message);
+        closeModal();
+        return;
+      }
+
+      // el update local ocurre aqui como respuesta inmediata;
+      // la suscripcion realtime de abajo tambien lo confirmara
+      // (y es la que actualiza la pantalla de otros dispositivos)
+      doneState[nameToUpdate] = newDoneValue;
+      layerByName[nameToUpdate].setStyle(cuadraStyle(nameToUpdate));
+      updateStats();
+      closeModal();
+    });
+
+    // ---- 4b. Desmarcar todo el territorio (solo visible/usable con sesion) ----
+    const resetTerrBtn = document.getElementById('resetTerrBtn');
+    const resetOverlay = document.getElementById('resetOverlay');
+    const resetCuadraCount = document.getElementById('resetCuadraCount');
+    const btnCancelReset = document.getElementById('btnCancelReset');
+    const btnConfirmReset = document.getElementById('btnConfirmReset');
+
+    function openResetModal() {
+      const markedCount = Object.values(doneState).filter(Boolean).length;
+      resetCuadraCount.textContent = markedCount;
+      resetOverlay.classList.add('open');
+    }
+    function closeResetModal() {
+      resetOverlay.classList.remove('open');
+    }
+
+    resetTerrBtn.addEventListener('click', () => {
+      // requireLoginThen es una segunda capa de seguridad: el boton ya esta
+      // oculto para quien no tiene sesion, pero por si el estado quedo viejo
+      requireLoginThen(openResetModal, 'Inicia sesion para desmarcar todo el territorio.');
+    });
+
+    btnCancelReset.addEventListener('click', closeResetModal);
+    resetOverlay.addEventListener('click', (e) => {
+      if (e.target === resetOverlay) closeResetModal();
+    });
+
+    btnConfirmReset.addEventListener('click', async () => {
+      btnConfirmReset.disabled = true;
+      btnConfirmReset.textContent = 'Desmarcando...';
+
+      const { error: resetError } = await supabaseClient
+        .from('cuadras')
+        .update({ done: false })
+        .eq('territorio', terrNum)
+        .eq('done', true);
+
+      btnConfirmReset.disabled = false;
+      btnConfirmReset.textContent = 'Si, desmarcar todo';
+
+      if (resetError) {
+        alert('No se pudo desmarcar el territorio: ' + resetError.message);
+        closeResetModal();
+        return;
+      }
+
+      for (const feature of cuadraFeatures) {
+        const name = feature.properties.name;
+        doneState[name] = false;
+        if (layerByName[name]) layerByName[name].setStyle(cuadraStyle(name));
+      }
+      updateStats();
+      closeResetModal();
+    });
+
+    const cuadraLayer = L.geoJSON(cuadraFeatures, {
+      style: (feature) => cuadraStyle(feature.properties.name),
+      onEachFeature: (feature, layer) => {
+        const name = feature.properties.name;
+        layerByName[name] = layer;
+        layer.on('click', () => {
+          const mode = doneState[name] ? 'unmark' : 'mark';
+          const message = mode === 'unmark'
+            ? 'Inicia sesion para desmarcar la cuadra ' + name + '.'
+            : 'Inicia sesion para marcar la cuadra ' + name + ' como hecha.';
+          requireLoginThen(() => openModal(name, layer, mode), message);
+        });
+        layer.on('mouseover', () => layer.setStyle({ weight: 2.5 }));
+        layer.on('mouseout', () => layer.setStyle(cuadraStyle(name)));
+      }
+    }).addTo(map);
+
+    map.fitBounds(cuadraLayer.getBounds().extend(terrLayer.getBounds()), { padding: [20, 20] });
+
+    updateStats();
+
+    // ---- 5. Suscripcion en tiempo real: si otra persona marca una cuadra
+    // de este territorio desde otro dispositivo, se pinta de verde sola aqui ----
+    supabaseClient
+      .channel('cuadras-territorio-' + terrNum)
+      .on(
+        'postgres_changes',
+        { event: 'UPDATE', schema: 'public', table: 'cuadras', filter: 'territorio=eq.' + terrNum },
+        (payload) => {
+          const { name, done } = payload.new;
+          if (!(name in doneState)) return;
+          doneState[name] = done;
+          if (layerByName[name]) {
+            layerByName[name].setStyle(cuadraStyle(name));
+          }
+          updateStats();
+        }
+      )
+      .subscribe();
+  }
+</script>
+</body>
+</html>
